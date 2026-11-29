@@ -1,0 +1,6 @@
+Flask
+PyMySQL
+requests
+boto3
+python-dotenv
+gunicorn; sys_platform != "win32"
