@@ -1,6 +1,9 @@
 import os
 import json
 import uuid
+import threading
+import hmac
+import time
 from pathlib import Path
 
 import boto3
@@ -8,6 +11,7 @@ import requests
 import pymysql
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request
+
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
@@ -34,9 +38,13 @@ BANK_URL = os.getenv(
 ).rstrip("/")
 
 SHOP_PORT = int(os.getenv("SHOP_PORT", "8080"))
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
 
 PRODUCT_PRICE = 1000
 REQUEST_TIMEOUT = 5
+RECOVERY_INTERVAL = 5
+
+coordinator_lock = threading.RLock()
 
 
 # Database connection
@@ -64,14 +72,24 @@ def get_db_connection():
     return pymysql.connect(**config)
 
 
+def sql(query, args=(), fetch=False):
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(query, args)
+
+            if fetch:
+                return cur.fetchall()
+
+            return cur.rowcount
+
+
 # Database initialization
 
 def init_db():
-    connection = get_db_connection()
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
 
-    try:
-        with connection.cursor() as cursor:
-            cursor.execute("""
+            cur.execute("""
                 CREATE TABLE IF NOT EXISTS orders (
                     order_id VARCHAR(36) PRIMARY KEY,
                     user_id VARCHAR(50) NOT NULL,
@@ -89,53 +107,75 @@ def init_db():
                 ) ENGINE=InnoDB
             """)
 
-        print("Shop database initialized successfully")
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS coordinator_2pc (
+                    order_id VARCHAR(36) PRIMARY KEY,
+                    decision ENUM(
+                        'PREPARING',
+                        'COMMIT',
+                        'ABORT'
+                    ) NOT NULL,
+                    completed BOOLEAN NOT NULL DEFAULT FALSE,
+                    receipt_saved BOOLEAN NOT NULL DEFAULT FALSE
+                ) ENGINE=InnoDB
+            """)
 
-    finally:
-        connection.close()
+    print("Shop database initialized successfully")
+
+
+# Request validation
+
+def validate_request(data):
+    if not isinstance(data, dict):
+        return False
+
+    user = data.get("user")
+    product = data.get("product")
+    qty = data.get("qty")
+
+    return (
+        isinstance(user, str)
+        and 0 < len(user) <= 50
+        and product == "p1"
+        and type(qty) is int
+        and 0 < qty <= 1000000
+    )
+
+
+# Administrative authorization
+
+def admin_authorized():
+    return bool(ADMIN_TOKEN) and hmac.compare_digest(
+        ADMIN_TOKEN,
+        request.headers.get("X-Admin-Token", "")
+    )
 
 
 # Order creation
 
 def save_order(order_id, user, product, qty, amount):
-    connection = get_db_connection()
+    sql("""
+        INSERT INTO orders (
+            order_id,
+            user_id,
+            product_id,
+            qty,
+            amount,
+            status
+        )
+        VALUES (%s,%s,%s,%s,%s,'PENDING')
+    """, (order_id, user, product, qty, amount))
 
-    try:
-        with connection.cursor() as cursor:
-            cursor.execute("""
-                INSERT INTO orders (
-                    order_id,
-                    user_id,
-                    product_id,
-                    qty,
-                    amount,
-                    status
-                )
-                VALUES (%s, %s, %s, %s, %s, 'PENDING')
-            """, (order_id, user, product, qty, amount))
-
-    finally:
-        connection.close()
-
-
-# Order status update
 
 def update_order_status(order_id, status):
-    connection = get_db_connection()
-
-    try:
-        with connection.cursor() as cursor:
-            cursor.execute("""
-                UPDATE orders
-                SET status = %s
-                WHERE order_id = %s
-            """, (status, order_id))
-
-    finally:
-        connection.close()
+    sql("""
+        UPDATE orders
+        SET status=%s
+        WHERE order_id=%s
+    """, (status, order_id))
 
 
-# Save receipt to Amazon S3
+# Amazon S3 receipt storage
 
 def save_receipt(order_id, user, product, qty, amount):
     receipt = {
@@ -143,7 +183,7 @@ def save_receipt(order_id, user, product, qty, amount):
         "user": user,
         "product": product,
         "qty": qty,
-        "amount": amount,
+        "amount": int(amount),
         "currency": "UAH",
         "status": "CONFIRMED"
     }
@@ -165,239 +205,614 @@ def save_receipt(order_id, user, product, qty, amount):
     )
 
 
-# Warehouse compensation
-
-def release_stock(order_id, product, qty):
-    response = requests.post(
-        f"{WAREHOUSE_URL}/release",
-        json={
-            "order_id": order_id,
-            "product": product,
-            "qty": qty
-        },
-        timeout=REQUEST_TIMEOUT
-    )
-
-    response.raise_for_status()
-
-
-# Health check
+# Health checks
 
 @app.get("/health")
 def health():
-    return jsonify({
-        "service": "shop",
-        "status": "ok"
-    })
+    return jsonify(
+        service="shop",
+        status="ok"
+    )
 
-
-# Database health check
 
 @app.get("/health/db")
 def database_health():
     try:
-        connection = get_db_connection()
+        sql("SELECT 1", fetch=True)
 
-        try:
-            with connection.cursor() as cursor:
-                cursor.execute("SELECT 1")
-        finally:
-            connection.close()
-
-        return jsonify({
-            "service": "shop",
-            "database": DB_NAME,
-            "status": "ok"
-        })
+        return jsonify(
+            service="shop",
+            database=DB_NAME,
+            status="ok"
+        )
 
     except pymysql.MySQLError:
         app.logger.exception("Database connection failed")
 
-        return jsonify({
-            "service": "shop",
-            "status": "error"
-        }), 503
+        return jsonify(
+            service="shop",
+            status="error"
+        ), 503
 
 
-# POST /orders
+# Participant communication
+
+def call_participant(url, action, payload, expected):
+    try:
+        response = requests.post(
+            f"{url}/{action}",
+            json=payload,
+            timeout=REQUEST_TIMEOUT
+        )
+
+        body = response.json()
+
+        success = (
+            response.status_code == 200
+            and isinstance(body, dict)
+            and body.get("status") == expected
+            and body.get("order_id") == payload["order_id"]
+        )
+
+        return success, response.status_code
+
+    except (requests.RequestException, ValueError):
+        return False, 503
+
+
+# Durable transaction registration
+
+def register_transaction(order_id, user, product, qty, amount):
+    with get_db_connection() as conn:
+        conn.begin()
+
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO orders (
+                        order_id,
+                        user_id,
+                        product_id,
+                        qty,
+                        amount,
+                        status
+                    )
+                    VALUES (%s,%s,%s,%s,%s,'PENDING')
+                """, (
+                    order_id,
+                    user,
+                    product,
+                    qty,
+                    amount
+                ))
+
+                cur.execute("""
+                    INSERT INTO coordinator_2pc (
+                        order_id,
+                        decision
+                    )
+                    VALUES (%s,'PREPARING')
+                """, (order_id,))
+
+            conn.commit()
+
+        except Exception:
+            conn.rollback()
+            raise
+
+
+# Persist coordinator decision
+
+def save_decision(order_id, decision):
+    updated = sql("""
+        UPDATE coordinator_2pc
+        SET decision=%s
+        WHERE order_id=%s
+          AND decision='PREPARING'
+    """, (decision, order_id))
+
+    if updated != 1:
+        raise RuntimeError("Coordinator decision conflict")
+
+
+# Phase 2: Commit or Rollback
+
+def finish_transaction(order_id, decision):
+    if decision == "COMMIT":
+        action = "commit"
+        expected = "COMMITTED"
+        order_status = "CONFIRMED"
+
+    elif decision == "ABORT":
+        action = "rollback"
+        expected = "ABORTED"
+        order_status = "FAILED"
+
+    else:
+        raise ValueError("Invalid transaction decision")
+
+    warehouse_ok, _ = call_participant(
+        WAREHOUSE_URL,
+        action,
+        {"order_id": order_id},
+        expected
+    )
+
+    bank_ok, _ = call_participant(
+        BANK_URL,
+        action,
+        {"order_id": order_id},
+        expected
+    )
+
+    if not warehouse_ok or not bank_ok:
+        app.logger.warning(
+            "Transaction %s awaits recovery",
+            order_id
+        )
+
+        return False
+
+    with get_db_connection() as conn:
+        conn.begin()
+
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    UPDATE orders
+                    SET status=%s
+                    WHERE order_id=%s
+                """, (order_status, order_id))
+
+                cur.execute("""
+                    UPDATE coordinator_2pc
+                    SET completed=TRUE
+                    WHERE order_id=%s
+                """, (order_id,))
+
+            conn.commit()
+
+        except Exception:
+            conn.rollback()
+            raise
+
+    return True
+
+
+# Receipt recovery
+
+def save_pending_receipts():
+    rows = sql("""
+        SELECT
+            o.order_id,
+            o.user_id,
+            o.product_id,
+            o.qty,
+            o.amount
+        FROM orders o
+        JOIN coordinator_2pc c
+            ON o.order_id=c.order_id
+        WHERE c.decision='COMMIT'
+          AND c.completed=TRUE
+          AND c.receipt_saved=FALSE
+    """, fetch=True)
+
+    for row in rows:
+        try:
+            save_receipt(
+                row["order_id"],
+                row["user_id"],
+                row["product_id"],
+                row["qty"],
+                row["amount"]
+            )
+
+            sql("""
+                UPDATE coordinator_2pc
+                SET receipt_saved=TRUE
+                WHERE order_id=%s
+            """, (row["order_id"],))
+
+        except Exception:
+            app.logger.exception(
+                "Receipt recovery failed for %s",
+                row["order_id"]
+            )
+
+
+# Transaction recovery
+
+def recover_transactions():
+    with coordinator_lock:
+
+        # No durable COMMIT decision means the transaction
+        # must be aborted after coordinator failure.
+
+        sql("""
+            UPDATE coordinator_2pc
+            SET decision='ABORT'
+            WHERE decision='PREPARING'
+        """)
+
+        transactions = sql("""
+            SELECT order_id, decision
+            FROM coordinator_2pc
+            WHERE completed=FALSE
+        """, fetch=True)
+
+        for transaction in transactions:
+            try:
+                finish_transaction(
+                    transaction["order_id"],
+                    transaction["decision"]
+                )
+
+            except Exception:
+                app.logger.exception(
+                    "Transaction recovery failed"
+                )
+
+        save_pending_receipts()
+
+
+def recovery_loop():
+    while True:
+        try:
+            recover_transactions()
+
+        except Exception:
+            app.logger.exception(
+                "Recovery failed; retry scheduled"
+            )
+
+        time.sleep(RECOVERY_INTERVAL)
+
+
+# Two-Phase Commit order processing
 
 @app.post("/orders")
-def create_order():
+@app.post("/orders/2pc")
+def create_order_2pc():
     data = request.get_json(silent=True)
 
-    if not isinstance(data, dict):
-        return jsonify({
-            "error": "invalid_request"
-        }), 400
+    if not validate_request(data):
+        return jsonify(error="invalid_request"), 400
 
-    user = data.get("user")
-    product = data.get("product")
-    qty = data.get("qty")
-
-    if (
-        not isinstance(user, str)
-        or not user
-        or len(user) > 50
-        or product != "p1"
-        or type(qty) is not int
-        or qty <= 0
-        or qty > 1000000
-    ):
-        return jsonify({
-            "error": "invalid_request"
-        }), 400
+    user = data["user"]
+    product = data["product"]
+    qty = data["qty"]
 
     order_id = str(uuid.uuid4())
     amount = PRODUCT_PRICE * qty
 
-    save_order(
-        order_id,
-        user,
-        product,
-        qty,
-        amount
-    )
+    with coordinator_lock:
+        try:
+            register_transaction(
+                order_id,
+                user,
+                product,
+                qty,
+                amount
+            )
 
-    # Step 1: reserve product
+            # Phase 1: Warehouse PREPARE
 
-    try:
-        warehouse_response = requests.post(
-            f"{WAREHOUSE_URL}/reserve",
-            json={
+            warehouse_ok, warehouse_code = call_participant(
+                WAREHOUSE_URL,
+                "prepare",
+                {
+                    "order_id": order_id,
+                    "product": product,
+                    "qty": qty
+                },
+                "PREPARED"
+            )
+
+            bank_ok = False
+            failure_code = warehouse_code
+
+            # Phase 1: Bank PREPARE
+
+            if warehouse_ok:
+                bank_ok, bank_code = call_participant(
+                    BANK_URL,
+                    "prepare",
+                    {
+                        "order_id": order_id,
+                        "user": user,
+                        "amount": amount
+                    },
+                    "PREPARED"
+                )
+
+                failure_code = bank_code
+
+            # Global decision
+
+            decision = (
+                "COMMIT"
+                if warehouse_ok and bank_ok
+                else "ABORT"
+            )
+
+            # Persist the decision before contacting participants.
+
+            save_decision(order_id, decision)
+
+            # Phase 2
+
+            completed = finish_transaction(
+                order_id,
+                decision
+            )
+
+            if not completed:
+                return jsonify(
+                    order_id=order_id,
+                    status="PENDING",
+                    decision=decision
+                ), 202
+
+            if decision == "ABORT":
+                if failure_code == 402:
+                    error = "insufficient_funds"
+                    status_code = 402
+
+                elif failure_code == 409:
+                    error = (
+                        "out_of_stock"
+                        if not warehouse_ok
+                        else "transaction_conflict"
+                    )
+                    status_code = 409
+
+                else:
+                    error = "service_unavailable"
+                    status_code = 503
+
+                return jsonify(
+                    order_id=order_id,
+                    status="FAILED",
+                    decision="ABORT",
+                    error=error
+                ), status_code
+
+            # Save receipt after successful commit.
+
+            receipt_saved = False
+
+            try:
+                save_receipt(
+                    order_id,
+                    user,
+                    product,
+                    qty,
+                    amount
+                )
+
+                sql("""
+                    UPDATE coordinator_2pc
+                    SET receipt_saved=TRUE
+                    WHERE order_id=%s
+                """, (order_id,))
+
+                receipt_saved = True
+
+            except Exception:
+                app.logger.exception(
+                    "Receipt awaits recovery"
+                )
+
+            return jsonify(
+                order_id=order_id,
+                status="CONFIRMED",
+                decision="COMMIT",
+                receipt_saved=receipt_saved
+            ), 201
+
+        except (pymysql.MySQLError, RuntimeError):
+            app.logger.exception(
+                "Coordinator operation failed"
+            )
+
+            return jsonify(
+                order_id=order_id,
+                error="coordinator_error"
+            ), 503
+
+
+# Compensation-based order processing
+
+@app.post("/orders/compensation")
+def create_order_compensation():
+    data = request.get_json(silent=True)
+
+    if not validate_request(data):
+        return jsonify(error="invalid_request"), 400
+
+    user = data["user"]
+    product = data["product"]
+    qty = data["qty"]
+
+    order_id = str(uuid.uuid4())
+    amount = PRODUCT_PRICE * qty
+
+    with coordinator_lock:
+        try:
+            save_order(
+                order_id,
+                user,
+                product,
+                qty,
+                amount
+            )
+
+            warehouse_payload = {
                 "order_id": order_id,
                 "product": product,
                 "qty": qty
-            },
-            timeout=REQUEST_TIMEOUT
-        )
+            }
 
-    except requests.RequestException:
-        return jsonify({
-            "error": "service_unavailable"
-        }), 503
-
-    if warehouse_response.status_code == 409:
-        update_order_status(order_id, "FAILED")
-
-        return jsonify({
-            "error": "out_of_stock"
-        }), 409
-
-    if warehouse_response.status_code != 200:
-        return jsonify({
-            "error": "service_unavailable"
-        }), 503
-
-    # Step 2: charge customer
-
-    try:
-        bank_response = requests.post(
-            f"{BANK_URL}/charge",
-            json={
-                "order_id": order_id,
-                "user": user,
-                "amount": amount
-            },
-            timeout=REQUEST_TIMEOUT
-        )
-
-    except requests.RequestException:
-        # The payment outcome is unknown.
-        # Keep the order PENDING for reconciliation.
-        return jsonify({
-            "error": "service_unavailable"
-        }), 503
-
-    if bank_response.status_code == 402:
-        try:
-            release_stock(order_id, product, qty)
-
-        except requests.RequestException:
-            app.logger.exception(
-                "Warehouse compensation failed"
+            warehouse_ok, warehouse_code = call_participant(
+                WAREHOUSE_URL,
+                "reserve",
+                warehouse_payload,
+                "RESERVED"
             )
 
-            return jsonify({
-                "error": "service_unavailable"
-            }), 503
+            if not warehouse_ok:
+                if warehouse_code == 409:
+                    update_order_status(
+                        order_id,
+                        "FAILED"
+                    )
 
-        update_order_status(order_id, "FAILED")
+                    return jsonify(
+                        order_id=order_id,
+                        status="FAILED",
+                        error="out_of_stock"
+                    ), 409
 
-        return jsonify({
-            "error": "insufficient_funds"
-        }), 402
+                return jsonify(
+                    order_id=order_id,
+                    status="PENDING",
+                    error="service_unavailable"
+                ), 503
 
-    if bank_response.status_code != 200:
-        return jsonify({
-            "error": "service_unavailable"
-        }), 503
+            bank_ok, bank_code = call_participant(
+                BANK_URL,
+                "charge",
+                {
+                    "order_id": order_id,
+                    "user": user,
+                    "amount": amount
+                },
+                "CHARGED"
+            )
 
-    # Step 3: confirm order
+            if not bank_ok:
+                if bank_code == 402:
 
-    update_order_status(order_id, "CONFIRMED")
+                    released, _ = call_participant(
+                        WAREHOUSE_URL,
+                        "release",
+                        warehouse_payload,
+                        "RELEASED"
+                    )
 
-    # Step 4: save receipt
+                    if released:
+                        update_order_status(
+                            order_id,
+                            "FAILED"
+                        )
 
-    try:
-        save_receipt(
-            order_id,
-            user,
-            product,
-            qty,
-            amount
-        )
+                        return jsonify(
+                            order_id=order_id,
+                            status="FAILED",
+                            error="insufficient_funds"
+                        ), 402
 
-    except Exception:
-        app.logger.exception(
-            "Failed to save receipt for %s",
-            order_id
-        )
+                return jsonify(
+                    order_id=order_id,
+                    status="PENDING",
+                    error="service_unavailable"
+                ), 503
 
-        return jsonify({
-            "error": "receipt_unavailable",
-            "order_id": order_id,
-            "status": "CONFIRMED"
-        }), 503
+            update_order_status(
+                order_id,
+                "CONFIRMED"
+            )
 
-    return jsonify({
-        "order_id": order_id,
-        "status": "CONFIRMED"
-    }), 201
+            receipt_saved = False
+
+            try:
+                save_receipt(
+                    order_id,
+                    user,
+                    product,
+                    qty,
+                    amount
+                )
+
+                receipt_saved = True
+
+            except Exception:
+                app.logger.exception(
+                    "Compensation order receipt failed"
+                )
+
+            return jsonify(
+                order_id=order_id,
+                status="CONFIRMED",
+                receipt_saved=receipt_saved
+            ), 201
+
+        except pymysql.MySQLError:
+            app.logger.exception(
+                "Compensation order failed"
+            )
+
+            return jsonify(
+                order_id=order_id,
+                error="database_error"
+            ), 503
 
 
-# GET /orders/{id}
+# Get order by ID
 
 @app.get("/orders/<order_id>")
 def get_order(order_id):
-    connection = get_db_connection()
-
     try:
-        with connection.cursor() as cursor:
-            cursor.execute("""
-                SELECT
-                    order_id,
-                    user_id AS user,
-                    product_id AS product,
-                    qty,
-                    status
-                FROM orders
-                WHERE order_id = %s
-            """, (order_id,))
+        rows = sql("""
+            SELECT
+                order_id,
+                user_id AS user,
+                product_id AS product,
+                qty,
+                amount,
+                status
+            FROM orders
+            WHERE order_id=%s
+        """, (order_id,), fetch=True)
 
-            order = cursor.fetchone()
+        if not rows:
+            return jsonify(
+                error="order_not_found"
+            ), 404
 
-        if order is None:
-            return jsonify({
-                "error": "order_not_found"
-            }), 404
+        return jsonify(rows[0])
 
-        return jsonify(order), 200
-
-    finally:
-        connection.close()
+    except pymysql.MySQLError:
+        return jsonify(error="database_error"), 503
 
 
-# GET /state
+# Get transaction status
+
+@app.get("/transactions/<order_id>")
+def transaction_status(order_id):
+    try:
+        rows = sql("""
+            SELECT
+                order_id,
+                decision,
+                completed,
+                receipt_saved
+            FROM coordinator_2pc
+            WHERE order_id=%s
+        """, (order_id,), fetch=True)
+
+        if not rows:
+            return jsonify(
+                error="transaction_not_found"
+            ), 404
+
+        return jsonify(rows[0])
+
+    except pymysql.MySQLError:
+        return jsonify(error="database_error"), 503
+
+
+# Get distributed system state
 
 @app.get("/state")
 def get_state():
@@ -418,76 +833,144 @@ def get_state():
         stock = warehouse_response.json()["stock"]
         balances = bank_response.json()["balances"]
 
-    except (requests.RequestException, ValueError, KeyError):
-        return jsonify({
-            "error": "service_unavailable"
-        }), 503
+        orders = {
+            "CONFIRMED": 0,
+            "FAILED": 0,
+            "PENDING": 0
+        }
 
-    orders = {
-        "CONFIRMED": 0,
-        "FAILED": 0,
-        "PENDING": 0
-    }
+        rows = sql("""
+            SELECT status, COUNT(*) AS total
+            FROM orders
+            GROUP BY status
+        """, fetch=True)
 
-    connection = get_db_connection()
+        for row in rows:
+            orders[row["status"]] = row["total"]
+
+        return jsonify(
+            stock=stock,
+            balances=balances,
+            orders=orders
+        )
+
+    except (
+        requests.RequestException,
+        pymysql.MySQLError,
+        ValueError,
+        KeyError
+    ):
+        return jsonify(
+            error="service_unavailable"
+        ), 503
+
+
+# Manual transaction recovery
+
+@app.post("/admin/recover")
+def recover_now():
+    if not admin_authorized():
+        return jsonify(error="unauthorized"), 401
 
     try:
-        with connection.cursor() as cursor:
-            cursor.execute("""
-                SELECT status, COUNT(*) AS total
-                FROM orders
-                GROUP BY status
-            """)
+        recover_transactions()
 
-            for row in cursor.fetchall():
-                orders[row["status"]] = row["total"]
+        pending = sql("""
+            SELECT COUNT(*) AS total
+            FROM coordinator_2pc
+            WHERE completed=FALSE
+        """, fetch=True)
 
-    finally:
-        connection.close()
+        return jsonify(
+            status="ok",
+            pending=pending[0]["total"]
+        )
 
-    return jsonify({
-        "stock": stock,
-        "balances": balances,
-        "orders": orders
-    })
+    except Exception:
+        app.logger.exception("Manual recovery failed")
+
+        return jsonify(error="recovery_failed"), 503
 
 
-# POST /admin/reset
+# Reset system for laboratory testing
 
 @app.post("/admin/reset")
 def reset_system():
-    try:
-        warehouse_response = requests.post(
-            f"{WAREHOUSE_URL}/admin/reset",
-            timeout=REQUEST_TIMEOUT
-        )
+    if not admin_authorized():
+        return jsonify(error="unauthorized"), 401
 
-        warehouse_response.raise_for_status()
+    with coordinator_lock:
+        try:
+            pending = sql("""
+                SELECT order_id
+                FROM coordinator_2pc
+                WHERE completed=FALSE
+                   OR (
+                       decision='COMMIT'
+                       AND receipt_saved=FALSE
+                   )
+            """, fetch=True)
 
-        bank_response = requests.post(
-            f"{BANK_URL}/admin/reset",
-            timeout=REQUEST_TIMEOUT
-        )
+            if pending:
+                return jsonify(
+                    error="unfinished_transactions_exist"
+                ), 409
 
-        bank_response.raise_for_status()
+            legacy_pending = sql("""
+                SELECT order_id
+                FROM orders
+                WHERE status='PENDING'
+            """, fetch=True)
 
-    except requests.RequestException:
-        return jsonify({
-            "error": "service_unavailable"
-        }), 503
+            if legacy_pending:
+                return jsonify(
+                    error="pending_orders_exist"
+                ), 409
 
-    connection = get_db_connection()
+            warehouse_response = requests.post(
+                f"{WAREHOUSE_URL}/admin/reset",
+                timeout=REQUEST_TIMEOUT
+            )
 
-    try:
-        with connection.cursor() as cursor:
-            cursor.execute("DELETE FROM orders")
+            warehouse_response.raise_for_status()
 
-    finally:
-        connection.close()
+            bank_response = requests.post(
+                f"{BANK_URL}/admin/reset",
+                timeout=REQUEST_TIMEOUT
+            )
 
-    return jsonify({
-        "status": "ok"
-    })
+            bank_response.raise_for_status()
+
+            with get_db_connection() as conn:
+                conn.begin()
+
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "DELETE FROM coordinator_2pc"
+                        )
+
+                        cur.execute(
+                            "DELETE FROM orders"
+                        )
+
+                    conn.commit()
+
+                except Exception:
+                    conn.rollback()
+                    raise
+
+            return jsonify(status="ok")
+
+        except (
+            requests.RequestException,
+            pymysql.MySQLError
+        ):
+            app.logger.exception("System reset failed")
+
+            return jsonify(
+                error="reset_failed"
+            ), 503
 
 
 # Application startup
@@ -495,8 +978,15 @@ def reset_system():
 if __name__ == "__main__":
     init_db()
 
+    threading.Thread(
+        target=recovery_loop,
+        name="transaction-recovery",
+        daemon=True
+    ).start()
+
     app.run(
         host="0.0.0.0",
         port=SHOP_PORT,
-        debug=False
+        debug=False,
+        use_reloader=False
     )
