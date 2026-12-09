@@ -637,31 +637,69 @@ def create_order_compensation():
     order_id = str(uuid.uuid4())
     amount = PRODUCT_PRICE * qty
 
-    with coordinator_lock:
-        try:
-            save_order(
-                order_id,
-                user,
-                product,
-                qty,
-                amount
-            )
+    try:
+        save_order(
+            order_id,
+            user,
+            product,
+            qty,
+            amount
+        )
 
-            warehouse_payload = {
+        warehouse_payload = {
+            "order_id": order_id,
+            "product": product,
+            "qty": qty
+        }
+
+        warehouse_ok, warehouse_code = call_participant(
+            WAREHOUSE_URL,
+            "reserve",
+            warehouse_payload,
+            "RESERVED"
+        )
+
+        if not warehouse_ok:
+            if warehouse_code == 409:
+                update_order_status(
+                    order_id,
+                    "FAILED"
+                )
+
+                return jsonify(
+                    order_id=order_id,
+                    status="FAILED",
+                    error="out_of_stock"
+                ), 409
+
+            return jsonify(
+                order_id=order_id,
+                status="PENDING",
+                error="service_unavailable"
+            ), 503
+
+        bank_ok, bank_code = call_participant(
+            BANK_URL,
+            "charge",
+            {
                 "order_id": order_id,
-                "product": product,
-                "qty": qty
-            }
+                "user": user,
+                "amount": amount
+            },
+            "CHARGED"
+        )
 
-            warehouse_ok, warehouse_code = call_participant(
-                WAREHOUSE_URL,
-                "reserve",
-                warehouse_payload,
-                "RESERVED"
-            )
+        if not bank_ok:
+            if bank_code == 402:
 
-            if not warehouse_ok:
-                if warehouse_code == 409:
+                released, _ = call_participant(
+                    WAREHOUSE_URL,
+                    "release",
+                    warehouse_payload,
+                    "RELEASED"
+                )
+
+                if released:
                     update_order_status(
                         order_id,
                         "FAILED"
@@ -670,92 +708,53 @@ def create_order_compensation():
                     return jsonify(
                         order_id=order_id,
                         status="FAILED",
-                        error="out_of_stock"
-                    ), 409
-
-                return jsonify(
-                    order_id=order_id,
-                    status="PENDING",
-                    error="service_unavailable"
-                ), 503
-
-            bank_ok, bank_code = call_participant(
-                BANK_URL,
-                "charge",
-                {
-                    "order_id": order_id,
-                    "user": user,
-                    "amount": amount
-                },
-                "CHARGED"
-            )
-
-            if not bank_ok:
-                if bank_code == 402:
-
-                    released, _ = call_participant(
-                        WAREHOUSE_URL,
-                        "release",
-                        warehouse_payload,
-                        "RELEASED"
-                    )
-
-                    if released:
-                        update_order_status(
-                            order_id,
-                            "FAILED"
-                        )
-
-                        return jsonify(
-                            order_id=order_id,
-                            status="FAILED",
-                            error="insufficient_funds"
-                        ), 402
-
-                return jsonify(
-                    order_id=order_id,
-                    status="PENDING",
-                    error="service_unavailable"
-                ), 503
-
-            update_order_status(
-                order_id,
-                "CONFIRMED"
-            )
-
-            receipt_saved = False
-
-            try:
-                save_receipt(
-                    order_id,
-                    user,
-                    product,
-                    qty,
-                    amount
-                )
-
-                receipt_saved = True
-
-            except Exception:
-                app.logger.exception(
-                    "Compensation order receipt failed"
-                )
+                        error="insufficient_funds"
+                    ), 402
 
             return jsonify(
                 order_id=order_id,
-                status="CONFIRMED",
-                receipt_saved=receipt_saved
-            ), 201
-
-        except pymysql.MySQLError:
-            app.logger.exception(
-                "Compensation order failed"
-            )
-
-            return jsonify(
-                order_id=order_id,
-                error="database_error"
+                status="PENDING",
+                error="service_unavailable"
             ), 503
+
+        update_order_status(
+            order_id,
+            "CONFIRMED"
+        )
+
+        receipt_saved = False
+
+        try:
+            save_receipt(
+                order_id,
+                user,
+                product,
+                qty,
+                amount
+            )
+
+            receipt_saved = True
+
+        except Exception:
+            app.logger.exception(
+                "Compensation order receipt failed"
+            )
+
+        return jsonify(
+            order_id=order_id,
+            status="CONFIRMED",
+            receipt_saved=receipt_saved
+        ), 201
+
+    except pymysql.MySQLError:
+        app.logger.exception(
+            "Compensation order failed"
+        )
+
+        return jsonify(
+            order_id=order_id,
+            error="database_error"
+        ), 503
 
 
 # Get order by ID
